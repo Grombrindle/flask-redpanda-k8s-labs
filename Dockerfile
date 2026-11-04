@@ -1,5 +1,5 @@
 FROM python:3.12-slim
 WORKDIR /app
-RUN pip install --no-cache-dir flask redis
-COPY app.py .
+RUN pip install --no-cache-dir flask redis kafka-python
+COPY app.py worker.py ./
 CMD ["python", "app.py"]
