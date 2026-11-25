@@ -1,69 +1,106 @@
-import os, socket, json, time
-from flask import Flask, Response, render_template_string
-from kafka import KafkaProducer
+import json
+import os
+import socket
+import time
+
 import redis
+from flask import Flask, Response
+from kafka import KafkaProducer
+
+REDIS_HOST = os.environ.get("REDIS_HOST", "redis")
+REDIS_PORT = int(os.environ.get("REDIS_PORT", "6379"))
+BROKERS = os.environ.get("KAFKA_BROKER", "redpanda-client:9092").split(",")
+TOPIC = os.environ.get("VISITS_TOPIC", "visits-topic")
+POD_NAME = os.environ.get("POD_NAME") or socket.gethostname()
 
 app = Flask(__name__)
-
-REDIS_HOST   = os.environ.get("REDIS_HOST", "redis")
-REDIS_PORT   = int(os.environ.get("REDIS_PORT", 6379))
-KAFKA_BROKER = os.environ.get("KAFKA_BROKER", "redpanda-1:9092,redpanda-2:9092,redpanda-3:9092")
-TOPIC        = os.environ.get("VISITS_TOPIC", "visits-topic")
-
 r = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
-producer = KafkaProducer(
-    bootstrap_servers=KAFKA_BROKER,
-    value_serializer=lambda v: json.dumps(v).encode(),
-    key_serializer=lambda k: k.encode() if isinstance(k, str) else k,
-    retries=5, linger_ms=5, acks='all',
-)
-hostname = socket.gethostname()
 
-PAGE = """
-<!DOCTYPE html><html><body>
-<h1>Page served by: {{ hostname }}</h1>
-<p>Node visits (snapshot): {{ node_count }}</p>
-<p>Global visits: <span id="global">{{ global_count }}</span></p>
-<hr>
-<p>SSE connected to: <span id="sse_container">connecting...</span></p>
-<p>SSE Node visits: <span id="node">-</span></p>
+
+def retry(fn, label):
+    while True:
+        try:
+            return fn()
+        except Exception as e:
+            print(f"[{label}] dependency not ready: {e}", flush=True)
+            time.sleep(3)
+
+
+producer = retry(lambda: KafkaProducer(
+    bootstrap_servers=BROKERS,
+    key_serializer=lambda k: k.encode(),
+    value_serializer=lambda v: json.dumps(v).encode(),
+    acks="all",
+    retries=5,
+    linger_ms=5,
+    max_in_flight_requests_per_connection=1,
+), "web")
+
+PAGE = """<!doctype html>
+<html><head><meta charset="utf-8"><title>Lab 4</title></head>
+<body style="font-family:monospace;padding:24px">
+<h1>Pod: <span id="pod">__POD__</span></h1>
+<p>Global visits: <span id="g">__G__</span></p>
+<p>Node visits: <span id="n">__N__</span></p>
+<p id="s">SSE connecting...</p>
 <script>
 const es = new EventSource('/events');
-es.onmessage = (e) => {
+es.onmessage = function (e) {
   const d = JSON.parse(e.data);
-  document.getElementById('global').textContent = d.global;
-  document.getElementById('node').textContent = d.node;
-  document.getElementById('sse_container').textContent = d.container;
+  document.getElementById('pod').textContent = d.pod;
+  document.getElementById('g').textContent = d.global;
+  document.getElementById('n').textContent = d.node;
+  document.getElementById('s').textContent = 'live via SSE';
 };
-es.onerror = () => { document.getElementById('sse_container').textContent = 'reconnecting...'; };
+es.onerror = function () {
+  document.getElementById('s').textContent = 'SSE reconnecting...';
+};
 </script>
 </body></html>
 """
 
+
 @app.route("/")
 def index():
     g = int(r.get("global_counter") or 0)
-    n = int(r.get(f"node_counter:{hostname}") or 0)
-    producer.send(TOPIC, key=hostname, value={"container_id": hostname})
-    return render_template_string(PAGE, hostname=hostname, global_count=g, node_count=n)
+    n = int(r.get(f"node_counter:{POD_NAME}") or 0)
+    try:
+        producer.send(TOPIC, key=POD_NAME, value={"pod_name": POD_NAME})
+    except Exception as e:
+        print(f"[web] produce failed: {e}", flush=True)
+    body = PAGE.replace("__POD__", POD_NAME).replace("__G__", str(g)).replace("__N__", str(n))
+    resp = app.make_response(body)
+    resp.headers["X-Pod"] = POD_NAME
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
 
 @app.route("/events")
 def events():
     def stream():
         last = None
         while True:
-            g = int(r.get("global_counter") or 0)
-            n = int(r.get(f"node_counter:{hostname}") or 0)
-            payload = {"global": g, "node": n, "container": hostname}
+            try:
+                g = int(r.get("global_counter") or 0)
+                n = int(r.get(f"node_counter:{POD_NAME}") or 0)
+            except Exception:
+                g, n = -1, -1
+            payload = {"pod": POD_NAME, "global": g, "node": n}
             if payload != last:
                 yield f"data: {json.dumps(payload)}\n\n"
                 last = payload
             time.sleep(0.5)
-    return Response(stream(), mimetype="text/event-stream")
+
+    return Response(stream(), mimetype="text/event-stream", headers={
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",
+    })
+
 
 @app.route("/healthz")
 def healthz():
     return "ok\n"
+
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000, threaded=True)

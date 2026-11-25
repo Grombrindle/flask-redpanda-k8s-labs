@@ -1,23 +1,47 @@
-import os, json
+import json
+import os
+import socket
+import time
 from datetime import datetime, timezone
+
 from kafka import KafkaConsumer
 
-KAFKA_BROKER = os.environ.get("KAFKA_BROKER", "redpanda-1:9092,redpanda-2:9092,redpanda-3:9092")
-TOPIC        = os.environ.get("VISITS_TOPIC", "visits-topic")
+BROKERS = os.environ.get("KAFKA_BROKER", "redpanda-client:9092").split(",")
+TOPIC = os.environ.get("VISITS_TOPIC", "visits-topic")
+POD_NAME = os.environ.get("POD_NAME") or socket.gethostname()
 
-consumer = KafkaConsumer(
+
+def retry(fn, label):
+    while True:
+        try:
+            return fn()
+        except Exception as e:
+            print(f"[{label}] dependency not ready: {e}", flush=True)
+            time.sleep(3)
+
+
+consumer = retry(lambda: KafkaConsumer(
     TOPIC,
-    bootstrap_servers=KAFKA_BROKER,
+    bootstrap_servers=BROKERS,
     group_id="audit-group",
+    client_id=POD_NAME,
     auto_offset_reset="earliest",
     enable_auto_commit=True,
-)
+), "audit")
 
-print(f"[audit] listening on {TOPIC} group=audit-group", flush=True)
+print(f"[audit] pod={POD_NAME} group=audit-group topic={TOPIC}", flush=True)
+
 for msg in consumer:
     ts = datetime.now(timezone.utc).isoformat()
     try:
-        cid = json.loads(msg.value.decode()).get("container_id", "<no-id>")
+        pod = json.loads(msg.value.decode()).get("pod_name", "<missing>")
     except Exception:
-        cid = "<malformed>"
-    print(f"[audit] ts={ts} container={cid} partition={msg.partition} offset={msg.offset}", flush=True)
+        pod = "<malformed>"
+    print(json.dumps({
+        "ts": ts,
+        "worker_pod": POD_NAME,
+        "group": "audit-group",
+        "source_pod": pod,
+        "partition": msg.partition,
+        "offset": msg.offset,
+    }), flush=True)

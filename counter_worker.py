@@ -1,41 +1,60 @@
-import os, json
+import json
+import os
+import socket
+import time
+
 import redis
 from kafka import KafkaConsumer, KafkaProducer
 
-REDIS_HOST   = os.environ.get("REDIS_HOST", "redis")
-REDIS_PORT   = int(os.environ.get("REDIS_PORT", 6379))
-KAFKA_BROKER = os.environ.get("KAFKA_BROKER", "redpanda-1:9092,redpanda-2:9092,redpanda-3:9092")
-TOPIC        = os.environ.get("VISITS_TOPIC", "visits-topic")
-DLQ_TOPIC    = os.environ.get("DLQ_TOPIC", "visits-dlq")
+REDIS_HOST = os.environ.get("REDIS_HOST", "redis")
+REDIS_PORT = int(os.environ.get("REDIS_PORT", "6379"))
+BROKERS = os.environ.get("KAFKA_BROKER", "redpanda-client:9092").split(",")
+TOPIC = os.environ.get("VISITS_TOPIC", "visits-topic")
+DLQ_TOPIC = os.environ.get("DLQ_TOPIC", "visits-dlq")
+POD_NAME = os.environ.get("POD_NAME") or socket.gethostname()
 
 r = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
-consumer = KafkaConsumer(
+
+
+def retry(fn, label):
+    while True:
+        try:
+            return fn()
+        except Exception as e:
+            print(f"[{label}] dependency not ready: {e}", flush=True)
+            time.sleep(3)
+
+
+consumer = retry(lambda: KafkaConsumer(
     TOPIC,
-    bootstrap_servers=KAFKA_BROKER,
+    bootstrap_servers=BROKERS,
     group_id="counter-group",
+    client_id=POD_NAME,
     auto_offset_reset="earliest",
     enable_auto_commit=True,
-)
-dlq = KafkaProducer(
-    bootstrap_servers=KAFKA_BROKER,
-    value_serializer=lambda v: v if isinstance(v, bytes) else json.dumps(v).encode(),
-    key_serializer=lambda k: k if isinstance(k, bytes) else (k.encode() if k else None),
-    retries=3, acks='all',
-)
+), "counter")
 
-print(f"[counter] listening on {TOPIC} group=counter-group", flush=True)
+dlq = retry(lambda: KafkaProducer(
+    bootstrap_servers=BROKERS,
+    acks="all",
+    retries=5,
+    max_in_flight_requests_per_connection=1,
+), "counter-dlq")
+
+print(f"[counter] pod={POD_NAME} group=counter-group topic={TOPIC}", flush=True)
+
 for msg in consumer:
     try:
         data = json.loads(msg.value.decode())
-        cid = data.get("container_id")
-        if not cid:
-            raise ValueError("missing container_id")
+        pod = data["pod_name"]
+        if not isinstance(pod, str) or not pod:
+            raise ValueError("empty pod_name")
         g = r.incr("global_counter")
-        n = r.incr(f"node_counter:{cid}")
-        print(f"[counter] partition={msg.partition} offset={msg.offset} container={cid} global={g} node={n}", flush=True)
+        n = r.incr(f"node_counter:{pod}")
+        print(f"[counter] partition={msg.partition} offset={msg.offset} "
+              f"pod={pod} global={g} node={n}", flush=True)
     except Exception as e:
-        print(f"[counter] DLQ partition={msg.partition} offset={msg.offset} err={e}", flush=True)
-        try:
-            dlq.send(DLQ_TOPIC, key=msg.key, value=msg.value)
-        except Exception as pe:
-            print(f"[counter] DLQ send failed: {pe}", flush=True)
+        dlq.send(DLQ_TOPIC, key=msg.key, value=msg.value)
+        dlq.flush()
+        print(f"[counter] DLQ partition={msg.partition} offset={msg.offset} "
+              f"reason={e}", flush=True)

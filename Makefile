@@ -1,24 +1,41 @@
-# Stack on Docker Compose (Flask + Redis + nginx, later with Redpanda)
-.PHONY: up down ps logs test
+# Kubernetes (minikube) deployment: Flask + Redis + Redpanda + workers + nginx
+IMAGE ?= lab-app:dev
 
-certs/server.crt:
+.PHONY: help build load secrets deploy status test down
+
+help:
+	@echo "Targets: build load secrets deploy status test down"
+
+certs/tls.crt:
 	mkdir -p certs
 	openssl req -x509 -nodes -newkey rsa:2048 -days 365 \
-		-keyout certs/server.key -out certs/server.crt \
-		-subj "/CN=localhost"
+		-keyout certs/tls.key -out certs/tls.crt \
+		-subj "/CN=localhost" \
+		-addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
 
-up: certs/server.crt
-	@[ -f .env ] || cp .env.example .env
-	docker compose up -d --build
+build:
+	docker build -t $(IMAGE) .
 
-down:
-	docker compose down
+load:
+	minikube image load $(IMAGE) || minikube image build -t $(IMAGE) .
 
-ps:
-	docker compose ps
+secrets: certs/tls.crt
+	kubectl create secret tls nginx-tls --cert=certs/tls.crt --key=certs/tls.key --dry-run=client -o yaml | kubectl apply -f -
+	kubectl create configmap nginx-conf --from-file=nginx.conf --dry-run=client -o yaml | kubectl apply -f -
 
-logs:
-	docker compose logs -f
+deploy: build load secrets
+	kubectl delete job topic-init --ignore-not-found
+	kubectl apply -f k8s.yaml
+	kubectl rollout status statefulset/redpanda --timeout=600s
+	kubectl wait --for=condition=complete job/topic-init --timeout=300s
+	@for d in redis web counter-worker audit-worker nginx; do kubectl rollout status deploy/$$d --timeout=300s; done
+	@echo "HTTPS: https://$$(minikube ip):30443"
+
+status:
+	kubectl get pods -o wide
 
 test:
-	curl -kfsS -o /dev/null -w 'https://localhost -> %{http_code}\n' https://localhost/
+	curl -kfsS -o /dev/null -w 'https://web -> %{http_code}\n' https://$$(minikube ip):30443/
+
+down:
+	kubectl delete -f k8s.yaml --ignore-not-found
