@@ -6,6 +6,8 @@ import time
 import redis
 from kafka import KafkaConsumer, KafkaProducer
 
+import event_security as sec
+
 REDIS_HOST = os.environ.get("REDIS_HOST", "redis")
 REDIS_PORT = int(os.environ.get("REDIS_PORT", "6379"))
 BROKERS = os.environ.get("KAFKA_BROKER", "redpanda-client:9092").split(",")
@@ -41,20 +43,26 @@ dlq = retry(lambda: KafkaProducer(
     max_in_flight_requests_per_connection=1,
 ), "counter-dlq")
 
-print(f"[counter] pod={POD_NAME} group=counter-group topic={TOPIC}", flush=True)
+print(f"[counter] pod={POD_NAME} group=counter-group topic={TOPIC} skew={sec.MAX_SKEW}s", flush=True)
 
 for msg in consumer:
     try:
-        data = json.loads(msg.value.decode())
-        pod = data["pod_name"]
-        if not isinstance(pod, str) or not pod:
-            raise ValueError("empty pod_name")
-        g = r.incr("global_counter")
-        n = r.incr(f"node_counter:{pod}")
-        print(f"[counter] partition={msg.partition} offset={msg.offset} "
-              f"pod={pod} global={g} node={n}", flush=True)
-    except Exception as e:
-        dlq.send(DLQ_TOPIC, key=msg.key, value=msg.value)
+        event = json.loads(msg.value.decode())
+    except Exception:
+        event = None
+        ok, reason = False, "bad_json"
+    if event is not None:
+        ok, reason = sec.validate(event)
+
+    if not ok:
+        dlq.send(DLQ_TOPIC, key=msg.key, value=msg.value,
+                 headers=[("dlq_reason", reason.encode())])
         dlq.flush()
-        print(f"[counter] DLQ partition={msg.partition} offset={msg.offset} "
-              f"reason={e}", flush=True)
+        print(f"[counter] DLQ reason={reason} partition={msg.partition} offset={msg.offset}", flush=True)
+        continue
+
+    pod = event["pod_name"]
+    g = r.incr("global_counter")
+    n = r.incr(f"node_counter:{pod}")
+    print(f"[counter] OK partition={msg.partition} offset={msg.offset} "
+          f"pod={pod} global={g} node={n}", flush=True)

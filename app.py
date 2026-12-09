@@ -7,6 +7,8 @@ import redis
 from flask import Flask, Response
 from kafka import KafkaProducer
 
+import event_security as sec
+
 REDIS_HOST = os.environ.get("REDIS_HOST", "redis")
 REDIS_PORT = int(os.environ.get("REDIS_PORT", "6379"))
 BROKERS = os.environ.get("KAFKA_BROKER", "redpanda-client:9092").split(",")
@@ -37,11 +39,12 @@ producer = retry(lambda: KafkaProducer(
 ), "web")
 
 PAGE = """<!doctype html>
-<html><head><meta charset="utf-8"><title>Lab 4</title></head>
+<html><head><meta charset="utf-8"><title>Lab 5</title></head>
 <body style="font-family:monospace;padding:24px">
 <h1>Pod: <span id="pod">__POD__</span></h1>
 <p>Global visits: <span id="g">__G__</span></p>
 <p>Node visits: <span id="n">__N__</span></p>
+<p>Events signed: HMAC-SHA256 (event_id, pod_name, timestamp)</p>
 <p id="s">SSE connecting...</p>
 <script>
 const es = new EventSource('/events');
@@ -65,7 +68,7 @@ def index():
     g = int(r.get("global_counter") or 0)
     n = int(r.get(f"node_counter:{POD_NAME}") or 0)
     try:
-        producer.send(TOPIC, key=POD_NAME, value={"pod_name": POD_NAME})
+        producer.send(TOPIC, key=POD_NAME, value=sec.make_event(POD_NAME))
     except Exception as e:
         print(f"[web] produce failed: {e}", flush=True)
     body = PAGE.replace("__POD__", POD_NAME).replace("__G__", str(g)).replace("__N__", str(n))

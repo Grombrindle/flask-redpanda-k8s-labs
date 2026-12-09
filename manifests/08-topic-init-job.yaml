@@ -1,0 +1,41 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: topic-init
+spec:
+  backoffLimit: 5
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: rpk
+          image: redpandadata/redpanda:latest
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              B=redpanda-0.redpanda.default.svc.cluster.local:9092
+              echo "waiting for redpanda..."
+              until rpk cluster info --brokers "$B" >/dev/null 2>&1; do sleep 3; done
+              rpk cluster config set auto_create_topics_enabled false --brokers "$B" || true
+              for T in visits-topic visits-dlq; do
+                i=0
+                while :; do
+                  SPEC=$(rpk topic list --brokers "$B" 2>/dev/null | awk -v t="$T" '$1==t {print $2" "$3}')
+                  if [ "$SPEC" = "3 3" ]; then
+                    echo "$T correct: 3 partitions, RF 3"
+                    break
+                  fi
+                  if [ -n "$SPEC" ]; then
+                    echo "$T has wrong spec [$SPEC] - deleting to repair"
+                    rpk topic delete "$T" --brokers "$B" || true
+                    sleep 3
+                  fi
+                  rpk topic create "$T" -p 3 -r 3 -c min.insync.replicas=2 --brokers "$B" || true
+                  i=$((i+1))
+                  if [ "$i" -ge 60 ]; then echo "timeout fixing $T"; exit 1; fi
+                  sleep 5
+                done
+                rpk topic alter-config "$T" --set min.insync.replicas=2 --brokers "$B" || true
+              done
+              rpk topic list --brokers "$B"

@@ -1,0 +1,31 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: counter-worker
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: counter-worker}
+  template:
+    metadata:
+      labels: {app: counter-worker}
+    spec:
+      containers:
+        - name: counter
+          image: lab-app:dev
+          imagePullPolicy: Never
+          command: ["python", "counter_worker.py"]
+          envFrom:
+            - configMapRef: {name: lab5-config}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef: {fieldPath: metadata.name}
+            - name: EVENT_SIGNING_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: event-signing-secret
+                  key: EVENT_SIGNING_SECRET
+          resources:
+            requests: {cpu: 50m, memory: 96Mi}
+            limits: {memory: 320Mi}
